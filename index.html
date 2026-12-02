@@ -326,7 +326,7 @@ html,body{height:100%;overflow:hidden;font-family:var(--sans);font-size:13px;col
   <div class="conn-dot" id="connDot"></div>
   <span class="conn-lbl" id="connLbl">Ожидание Grist…</span>
 </div>
-<footer class="ver-footer">v0.40.0</footer>
+<footer class="ver-footer">v0.41.0</footer>
 
 <script>
 'use strict';
@@ -1272,7 +1272,6 @@ function registerNotificationForProduct(g, btn) {
   if (!list.length) { window.alert('Нет документов для извещения — все версии из inventory_book уже отражены в реестре.'); return; }
 
   var fields = {
-    Number: computeNextNumber(prefix, year),
     IssueDate: inputValueToDate(dateVal),
     Product: g.rawProductId,
     ProductName: comp ? comp.name : (g.unassignedName || ''),
@@ -1292,17 +1291,16 @@ function registerNotificationForProduct(g, btn) {
   btn.disabled = true;
   grist.selectedTable.create({ fields: fields }).then(function (result) {
     var newId = (result && typeof result.id !== 'undefined') ? result.id : (Array.isArray(result) ? result[0].id : undefined);
-    state.records.push(Object.assign({ id: newId }, fields));
     delete state.expandedProductIds[g.productId];
     if (state.previewProductId === g.productId) state.previewProductId = null;
-    rebuildAllProductGroups();
+    if (state.records.some(function (r) { return r.id === newId; })) renderProductsList();
   }).catch(function (err) {
     showError(err);
     btn.disabled = false;
   });
 }
 
-// ---------- Registry table (list + inline edit + delete) ----------
+// ---------- Registry table (list + inline edit) ----------
 
 var regBody = document.getElementById('regBody');
 var regCount = document.getElementById('regCount');
@@ -1339,28 +1337,32 @@ function pluralDocs(n) {
   return 'документов';
 }
 
+function compareNoticeNumbers(a, b) {
+  var left = String(a.Number == null ? '' : a.Number).trim();
+  var right = String(b.Number == null ? '' : b.Number).trim();
+  if (!left || !right) return Number(!left) - Number(!right);
+
+  var pattern = /^(?:.+\.)?(\d+)(?:[-/](\d{4}))?$/;
+  var leftParts = pattern.exec(left);
+  var rightParts = pattern.exec(right);
+  if (leftParts && rightParts) {
+    var diff = Number(rightParts[2] || 0) - Number(leftParts[2] || 0)
+      || Number(rightParts[1]) - Number(leftParts[1]);
+    if (diff) return diff;
+  } else if (leftParts || rightParts) {
+    return leftParts ? -1 : 1;
+  }
+  return right.localeCompare(left, undefined, { numeric: true });
+}
+
 function renderRegistry() {
-  // Records with no Number assigned yet are blank placeholders (e.g. a row
-  // started directly in the Grist grid, never filled via "Зарегистрировать")
-  // — nothing to show for them, and with no IssueDate they'd sort to the very
-  // bottom of the list and only be hidden by a year filter, never by "Все".
-  //
-  // The opposite case: rows that have only a Number and nothing else — added
-  // to close historical gaps in the numbering (so computeNextNumber() doesn't
-  // reissue an already-used number) without a real notice behind them. Those
-  // stay in state.records for the counter but are hidden from the list too.
+  // Keep numbering placeholders in state.records, but out of the registry.
   var allRecords = state.records.filter(function (r) {
-    if (!r.Number) return false;
-    var isGapFiller = !r.Product && !r.ChangeReason && !r.DocumentDesignations;
-    return !isGapFiller;
+    return r.Product || r.ChangeReason || r.DocumentDesignations;
   });
   regCount.textContent = allRecords.length;
   var q = (regFilterInput.value || '').trim().toLowerCase();
-  var rows = allRecords.slice().sort(function (a, b) {
-    var diff = (b.IssueDate || 0) - (a.IssueDate || 0);
-    if (diff) return diff;
-    return String(b.Number || '').localeCompare(String(a.Number || ''), undefined, { numeric: true });
-  });
+  var rows = allRecords.sort(compareNoticeNumbers);
   if (q) {
     rows = rows.filter(function (r) {
       var docsText = resolveDocsForRecord(r).map(function (d) { return d.designation; }).join(' ');

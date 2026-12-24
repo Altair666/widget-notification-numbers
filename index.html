@@ -119,7 +119,7 @@ html,body{height:100%;overflow:hidden;font-family:var(--sans);font-size:13px;col
 .reg-docs{text-align:center!important;white-space:pre-wrap;font-family:var(--mono);font-size:11px;max-width:220px;word-break:break-word;overflow-wrap:anywhere}
 .reg-reason{text-align:left!important;white-space:pre-wrap;max-width:360px;word-break:break-word;overflow-wrap:anywhere}
 .reg-product{word-break:break-word;overflow-wrap:anywhere}
-.reg-note-text{line-height:1.4;min-height:2.8em}
+.reg-note-text{line-height:1.4;min-height:2.8em;white-space:pre-line}
 .reg-table tr.reg-group-end td{border-bottom:2px solid var(--brd)}
 .reg-note-text.clamped{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .reg-empty{padding:16px;text-align:center;color:var(--tx3);font-size:12px}
@@ -327,7 +327,7 @@ html,body{height:100%;overflow:hidden;font-family:var(--sans);font-size:13px;col
   <div class="conn-dot" id="connDot"></div>
   <span class="conn-lbl" id="connLbl">Ожидание Grist…</span>
 </div>
-<footer class="ver-footer">v0.43.0</footer>
+<footer class="ver-footer">v0.44.0</footer>
 
 <script>
 'use strict';
@@ -847,8 +847,12 @@ function reasonGroups(list) {
 // Документы сортируются так, чтобы одинаковые причины стояли рядом: группы по
 // тексту причины («(без причины)» — последней), внутри группы — обозначения по
 // возрастанию. Порядок един для реестра и PDF (одна функция на оба).
+// Переносы строк из Note сохраняются (каждая непустая строка — отдельная строка
+// причины в реестре и PDF), пробелы/табы внутри строк схлопываются.
 function normalizeReasonText(text) {
-  return String(text || '').split(/\s+/).filter(Boolean).join(' ');
+  return String(text || '').split(/\r?\n/).map(function (line) {
+    return line.split(/[ \t]+/).filter(Boolean).join(' ');
+  }).filter(Boolean).join('\n');
 }
 
 function compareDesignations(a, b) {
@@ -882,18 +886,14 @@ function noticeReasonGroups(r) {
   return groups;
 }
 
-// Сводка причин построчно «причина — дес1 изм.a, дес2 изм.b» — для свёрнутого
-// вида реестра и поиска (обозначения включаются, т.к. в свёрнутом виде
-// отдельной колонки документов нет).
+// Сводка причин для свёрнутого вида реестра и поиска — только тексты причин,
+// по строке на группу (без обозначений: в свёрнутом виде строки документов не
+// показываются, а подписывать, к чему относится причина, не нужно — обозначения
+// видны в развёрнутом виде напротив своих причин).
 function noticeReasonSummary(r) {
   var groups = noticeReasonGroups(r);
   if (!groups.length) return String(r.ChangeReason || '');
-  return groups.map(function (g) {
-    var parts = g.docs.filter(function (d) { return d.designation; }).map(function (d) {
-      return d.designation + (d.version ? ' изм.' + d.version : '');
-    });
-    return g.reason + (parts.length ? ' — ' + parts.join(', ') : '');
-  }).join('\n');
+  return groups.map(function (g) { return g.reason; }).join('\n');
 }
 
 // Documents whose inventory_book row has no Product (no "первичное применение" —
@@ -1404,6 +1404,15 @@ function compareNoticeNumbers(a, b) {
 }
 
 function renderRegistry() {
+  // До загрузки inventory_book обозначения документов и причины ещё не
+  // разрешены (resolveDocsForRecord читает state.inventoryById) — вместо
+  // «#id (не найдено…)/без причины» показываем заглушку; по завершении
+  // загрузки loadInventoryBook() перерисует реестр.
+  if (!state.inventoryLoaded) {
+    regCount.textContent = '…';
+    regBody.innerHTML = '<div class="reg-empty">Загрузка данных…</div>';
+    return;
+  }
   // Keep numbering placeholders in state.records, but out of the registry.
   var allRecords = state.records.filter(function (r) {
     return r.Product || r.ChangeReason || r.DocumentDesignations;
@@ -1413,9 +1422,14 @@ function renderRegistry() {
   var rows = allRecords.sort(compareNoticeNumbers);
   if (q) {
     rows = rows.filter(function (r) {
-      // Обозначения и причины (включая авторасчёт по Note) — одной сводкой.
-      var hay = [r.Number, productLabelForRecord(r), noticeReasonSummary(r)]
-        .map(function (v) { return String(v || '').toLowerCase(); }).join(' ');
+      // Обозначения (из Note-документов) и причины (включая авторасчёт по
+      // Note) — одной сводкой; переносы строк схлопываются, чтобы поиск
+      // по многострочной причине работал по «случай»-тексту в одну строку.
+      var docsText = resolveDocsForRecord(r).map(function (d) {
+        return d.designation + (d.version ? ' изм.' + d.version : '');
+      }).join(' ');
+      var hay = [r.Number, productLabelForRecord(r), noticeReasonSummary(r), docsText]
+        .map(function (v) { return String(v || '').toLowerCase().replace(/\s+/g, ' '); }).join(' ');
       return hay.indexOf(q) !== -1;
     });
   }
@@ -1451,7 +1465,11 @@ function renderRegistry() {
     var docs = resolveDocsForRecord(r);
     var collapsible = docs.length > 2;
     var summaryText = noticeReasonSummary(r);
-    var reasonNeedsToggle = summaryText ? summaryText.split('\n').length > 2 : false;
+    // Clamp ставится сразу на любую непустую сводку, а пост-измерение после
+    // рендера снимает его там, где текст влезает в 2 строки (см. конец
+    // renderRegistry) — так длинная ОДНА строка, перенесённая браузером на
+    // 3 строки, тоже сворачивается в «...».
+    var reasonNeedsToggle = !!summaryText;
     var hasToggle = collapsible || reasonNeedsToggle;
     var rowToggled = !!state.expandedNoticeIds[r.id];
     var expanded = !collapsible || rowToggled;

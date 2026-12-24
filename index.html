@@ -120,6 +120,7 @@ html,body{height:100%;overflow:hidden;font-family:var(--sans);font-size:13px;col
 .reg-reason{text-align:left!important;white-space:pre-wrap;max-width:360px;word-break:break-word;overflow-wrap:anywhere}
 .reg-product{word-break:break-word;overflow-wrap:anywhere}
 .reg-note-text{line-height:1.4;min-height:2.8em}
+.reg-table tr.reg-group-end td{border-bottom:2px solid var(--brd)}
 .reg-note-text.clamped{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .reg-empty{padding:16px;text-align:center;color:var(--tx3);font-size:12px}
 .reg-num-toggle{display:inline-flex;align-items:center;gap:4px;cursor:pointer;user-select:none}
@@ -326,7 +327,7 @@ html,body{height:100%;overflow:hidden;font-family:var(--sans);font-size:13px;col
   <div class="conn-dot" id="connDot"></div>
   <span class="conn-lbl" id="connLbl">Ожидание Grist…</span>
 </div>
-<footer class="ver-footer">v0.42.0</footer>
+<footer class="ver-footer">v0.43.0</footer>
 
 <script>
 'use strict';
@@ -496,11 +497,7 @@ function refreshRoleRefsFromServer() {
         Approver: typeof (table.Approver && table.Approver[i]) === 'number' ? table.Approver[i] : 0,
         Product: typeof (table.Product && table.Product[i]) === 'number' ? table.Product[i] : 0,
         ChangeDeadline: (table.ChangeDeadline && table.ChangeDeadline[i]) || null,
-        IsExecuted: !!(table.IsExecuted && table.IsExecuted[i]),
-        // ChangeReason — живая формула (оверрайд ChangeReasonManual + расчёт из
-        // Note привязанных документов, см. формулу колонки); сам оверрайд — новая
-        // колонка вне view section, onRecords() её не присылает, читаем здесь.
-        ChangeReasonManual: (table.ChangeReasonManual && table.ChangeReasonManual[i]) || ''
+        IsExecuted: !!(table.IsExecuted && table.IsExecuted[i])
       };
     });
     state.roleRefsById = map;
@@ -840,6 +837,63 @@ function reasonGroups(list) {
     map[key].items.push(item);
   });
   return order;
+}
+
+// ---------- Причины по документам (реестр и PDF-бланк) ----------
+//
+// Причина документа = Note связанной строки inventory_book (пробелы нормализованы
+// — «сырые» Note бывают с переносами строк). Заполненная ChangeReason — общая
+// причина для ВСЕХ документов извещения («объединить изменение полностью»).
+// Документы сортируются так, чтобы одинаковые причины стояли рядом: группы по
+// тексту причины («(без причины)» — последней), внутри группы — обозначения по
+// возрастанию. Порядок един для реестра и PDF (одна функция на оба).
+function normalizeReasonText(text) {
+  return String(text || '').split(/\s+/).filter(Boolean).join(' ');
+}
+
+function compareDesignations(a, b) {
+  if (a.designation !== b.designation) return a.designation < b.designation ? -1 : 1;
+  return (Number(a.version) || 0) - (Number(b.version) || 0);
+}
+
+function noticeReasonGroups(r) {
+  var docs = resolveDocsForRecord(r);
+  var manual = String(r.ChangeReason || '').trim();
+  var groups = [];
+  var byRaw = {};
+  docs.forEach(function (doc) {
+    var invRow = doc.id != null ? state.inventoryById[doc.id] : null;
+    var raw = manual || (invRow ? normalizeReasonText(invRow.reason) : '');
+    if (!byRaw.hasOwnProperty(raw)) {
+      byRaw[raw] = { raw: raw, reason: raw || '(без причины)', docs: [], span: 0 };
+      groups.push(byRaw[raw]);
+    }
+    byRaw[raw].docs.push(doc);
+  });
+  groups.forEach(function (g) {
+    g.docs.sort(compareDesignations);
+    g.span = g.docs.length || 1;
+  });
+  groups.sort(function (a, b) {
+    if (a.raw === '' !== (b.raw === '')) return a.raw === '' ? 1 : -1; // пустые — в конец
+    if (a.raw === b.raw) return 0;
+    return a.raw < b.raw ? -1 : 1;
+  });
+  return groups;
+}
+
+// Сводка причин построчно «причина — дес1 изм.a, дес2 изм.b» — для свёрнутого
+// вида реестра и поиска (обозначения включаются, т.к. в свёрнутом виде
+// отдельной колонки документов нет).
+function noticeReasonSummary(r) {
+  var groups = noticeReasonGroups(r);
+  if (!groups.length) return String(r.ChangeReason || '');
+  return groups.map(function (g) {
+    var parts = g.docs.filter(function (d) { return d.designation; }).map(function (d) {
+      return d.designation + (d.version ? ' изм.' + d.version : '');
+    });
+    return g.reason + (parts.length ? ' — ' + parts.join(', ') : '');
+  }).join('\n');
 }
 
 // Documents whose inventory_book row has no Product (no "первичное применение" —
@@ -1303,9 +1357,9 @@ var editingId = null;
 // Причина изменения длиннее 2 строк сворачивается (line-clamp), чтобы не
 // растягивать строку таблицы. Разворачивается той же стрелкой слева у номера
 // извещения — см. toggleNotice()/state.expandedNoticeIds в renderRegistry().
-function buildReasonCell(r, needsToggle, expanded, onExpand) {
+function buildReasonCell(text, needsToggle, expanded, onExpand) {
   var frag = document.createDocumentFragment();
-  var text = r.ChangeReason || '';
+  text = String(text || '');
   var textEl = document.createElement('div');
   textEl.className = 'reg-note-text' + (needsToggle && !expanded ? ' clamped' : '');
   textEl.textContent = text;
@@ -1359,8 +1413,8 @@ function renderRegistry() {
   var rows = allRecords.sort(compareNoticeNumbers);
   if (q) {
     rows = rows.filter(function (r) {
-      var docsText = resolveDocsForRecord(r).map(function (d) { return d.designation; }).join(' ');
-      var hay = [r.Number, productLabelForRecord(r), docsText, r.ChangeReason]
+      // Обозначения и причины (включая авторасчёт по Note) — одной сводкой.
+      var hay = [r.Number, productLabelForRecord(r), noticeReasonSummary(r)]
         .map(function (v) { return String(v || '').toLowerCase(); }).join(' ');
       return hay.indexOf(q) !== -1;
     });
@@ -1396,8 +1450,8 @@ function renderRegistry() {
 
     var docs = resolveDocsForRecord(r);
     var collapsible = docs.length > 2;
-    var reasonText = r.ChangeReason || '';
-    var reasonNeedsToggle = reasonText ? reasonText.split('\n').length > 2 : false;
+    var summaryText = noticeReasonSummary(r);
+    var reasonNeedsToggle = summaryText ? summaryText.split('\n').length > 2 : false;
     var hasToggle = collapsible || reasonNeedsToggle;
     var rowToggled = !!state.expandedNoticeIds[r.id];
     var expanded = !collapsible || rowToggled;
@@ -1475,7 +1529,7 @@ function renderRegistry() {
       tr.appendChild(tdDn);
 
       var tdReason = document.createElement('td');
-      tdReason.className = 'reg-reason'; tdReason.appendChild(buildReasonCell(r, reasonNeedsToggle, reasonExpanded, expandNotice));
+      tdReason.className = 'reg-reason'; tdReason.appendChild(buildReasonCell(summaryText, reasonNeedsToggle, reasonExpanded, expandNotice));
       tr.appendChild(tdReason);
 
       var tdActions = document.createElement('td');
@@ -1492,9 +1546,19 @@ function renderRegistry() {
       return;
     }
 
-    var rowSpan = docs.length;
+    // Развёрнутый вид: по подстроке на каждый документ; причины — объединённые
+    // ячейки (rowSpan) на группу одинаковых причин, между группами усиленная
+    // линия-разделитель (CSS .reg-group-end). В ячейке причины — только текст
+    // причины: обозначения уже в своей колонке напротив.
+    var groups = noticeReasonGroups(r);
+    var flat = [];
+    groups.forEach(function (g) {
+      g.docs.forEach(function (d) { flat.push({ doc: d, group: g }); });
+    });
+    if (!flat.length) flat.push({ doc: { designation: '', version: null, id: null }, group: { reason: '(без причины)', span: 1 } });
+    var rowSpan = flat.length;
 
-    docs.forEach(function (doc, idx) {
+    flat.forEach(function (item, idx) {
       var tr = document.createElement('tr');
 
       if (idx === 0) {
@@ -1512,14 +1576,20 @@ function renderRegistry() {
       }
 
       var tdDn = document.createElement('td');
-      tdDn.className = 'reg-docs'; tdDn.textContent = doc.designation + (doc.version ? ' изм.' + doc.version : '');
+      tdDn.className = 'reg-docs'; tdDn.textContent = item.doc.designation + (item.doc.version ? ' изм.' + item.doc.version : '');
       tr.appendChild(tdDn);
 
-      if (idx === 0) {
+      if (idx === 0 || flat[idx - 1].group !== item.group) {
         var tdReason = document.createElement('td');
-        tdReason.className = 'reg-reason'; tdReason.rowSpan = rowSpan; tdReason.appendChild(buildReasonCell(r, reasonNeedsToggle, reasonExpanded, expandNotice));
+        tdReason.className = 'reg-reason';
+        tdReason.rowSpan = item.group.span;
+        tdReason.appendChild(buildReasonCell(item.group.reason, true, reasonExpanded, expandNotice));
         tr.appendChild(tdReason);
+      }
 
+      if (idx === rowSpan - 1 || flat[idx + 1].group !== item.group) tr.className = 'reg-group-end';
+
+      if (idx === 0) {
         var tdActions = document.createElement('td');
         tdActions.className = 'reg-actions'; tdActions.rowSpan = rowSpan;
         var editBtn = iconButton('cell-edit-btn', pencilSvg(), 'Редактировать');
@@ -1537,6 +1607,16 @@ function renderRegistry() {
 
   regBody.innerHTML = '';
   regBody.appendChild(table);
+
+  // Ячейки причин получают clamp заранее, но оставляем его только там, где
+  // текст реально не влезает в 2 строки (scrollHeight меряет полный контент
+  // даже под line-clamp).
+  Array.prototype.forEach.call(table.querySelectorAll('.reg-reason .reg-note-text.clamped'), function (el) {
+    if (el.scrollHeight <= el.clientHeight + 1) {
+      el.classList.remove('clamped', 'clickable');
+      el.removeAttribute('title');
+    }
+  });
 }
 
 function editableRow(r) {
@@ -1779,11 +1859,11 @@ function editableRow(r) {
   tdReason.className = 'reg-reason';
   var taReason = document.createElement('textarea');
   taReason.className = 'form-textarea';
-  // Правим только оверрайд ChangeReasonManual (предзаполнение из fetchTable,
-  // см. refreshRoleRefsFromServer) — пусто = колонка-формула ChangeReason
-  // пересчитывается сама из Note привязанных документов.
-  taReason.value = roleRefs.ChangeReasonManual || '';
-  taReason.placeholder = 'Пусто — причина вычисляется автоматически';
+  // Правим колонку ChangeReason: пусто = в реестре и PDF причины показываются
+  // по документам (Note из инвентарной книги), заполнено = общая причина для
+  // всех документов извещения.
+  taReason.value = r.ChangeReason || '';
+  taReason.placeholder = 'Пусто — причины по документам из Note';
   tdReason.appendChild(taReason);
   frag.appendChild(tdReason);
 
@@ -1792,7 +1872,7 @@ function editableRow(r) {
   var saveBtn = iconButton('cell-edit-btn save', checkSvg(), 'Сохранить');
   saveBtn.addEventListener('click', function () {
     var fields = {
-      ChangeReasonManual: taReason.value.trim(),
+      ChangeReason: taReason.value.trim(),
       Developer: typeof roleSel.developer === 'number' ? roleSel.developer : 0,
       Checker: typeof roleSel.checker === 'number' ? roleSel.checker : 0,
       NormControl: typeof roleSel.normControl === 'number' ? roleSel.normControl : 0,
@@ -1864,14 +1944,6 @@ function loadNoticePdfAssets() {
 // Графа 3 "Обозначение" на листе 1 (отдельное поле шапки, НЕ часть этой
 // таблицы) — если документ один, его обозначение; если их больше одного —
 // "см. ниже".
-function noticeContentRows(r) {
-  var docs = resolveDocsForRecord(r).filter(function (d) { return d.designation; });
-  if (!docs.length) return [{ izm: '—', obozn: '' }];
-  return docs.map(function (d) {
-    return { izm: (d.version != null ? String(d.version) : '—'), obozn: d.designation || '' };
-  });
-}
-
 function noticeEmployeeName(id) {
   var emp = id != null ? state.employeesById[id] : null;
   return emp ? emp.name : '';
@@ -1885,7 +1957,23 @@ function noticeEmployeeName(id) {
 // уточнение пользователя 2026-10-07.
 function gatherNoticeData(r) {
   var refs = state.roleRefsById[r.id] || {};
-  var rows = noticeContentRows(r);
+  // Группы причин — та же группировка, что в реестре (noticeReasonGroups):
+  // по строке на документ («Изм.» + «Обозначение»), одинаковые причины
+  // объединяются в одну вертикальную ячейку «Примечание». Заполненная
+  // ChangeReason = общая причина для всех строк.
+  var groups = noticeReasonGroups(r).map(function (g) {
+    var docs = g.docs.filter(function (d) { return d.designation; });
+    if (!docs.length) docs = [{ designation: '', version: null }];
+    return {
+      reason: g.reason,
+      rows: docs.map(function (d) {
+        return { izm: d.version != null ? String(d.version) : '—', obozn: d.designation || '' };
+      })
+    };
+  });
+  var rows = [];
+  groups.forEach(function (g) { rows.push.apply(rows, g.rows); });
+  if (!rows.length) rows = [{ izm: '—', obozn: '' }];
   var comp = state.componentsById[refs.Product || r.Product];
   var mainComp = rootProductFor(comp);
   return {
@@ -1896,7 +1984,7 @@ function gatherNoticeData(r) {
     applicability: mainComp ? (mainComp.decimal_number || '') : '',
     changeDeadline: formatDate(refs.ChangeDeadline),
     contentRows: rows,
-    contentReason: r.ChangeReason || '',
+    contentGroups: groups,
     date: formatDate(r.IssueDate),
     execRelease: !!refs.IsExecuted,
     izm: rows.length === 1 ? (rows[0].izm || '—') : '—', // графа 17: один компонент — его изменение, несколько — прочерк
@@ -1909,15 +1997,15 @@ function gatherNoticeData(r) {
 
 // Рисует таблицу графы 18 "Содержание изменения" — "Изм." | "Обозначение" |
 // "Примечание" — внутри прямоугольника существующего поля "content" из шаблона,
-// затем убирает само текстовое поле. rows — одна запись на каждый документ
-// (см. noticeContentRows); reasonText — ChangeReason извещения, пишется один
-// раз в "Примечание" (общее для всего извещения). Колонка "Изм." — 13 мм,
-// как официальная ячейка "Изм." в шапке графы 18 (make_forms_r50mod2.py:header_xth).
-// Таблица графы 18: строки = документы (компоненты) извещения, строка 7 мм;
-// при одном компоненте колонки "Изм." нет; "Обозначение" по ширине самой
-// длинной записи; "Примечание" переносится по словам и растягивает последнюю
-// строку. Если текст не влезает на лист, его остаток уходит на лист 1а вместе
-// с оставшимися строками. Отступ 10 мм со всех сторон.
+// затем убирает само текстовое поле. Строки — по документу извещения, сгруппированные
+// по одинаковым причинам (см. noticeReasonGroups/gatherNoticeData): "Примечание" —
+// вертикально объединённая ячейка на группу (только текст причины, без обозначений
+// — они в своей колонке напротив), группы разделяются полной горизонтальной линией.
+// Колонка "Изм." — 10 мм, как официальная ячейка "Изм." в шапке графы 18; при одном
+// документе колонки "Изм." нет; "Обозначение" по ширине самой длинной записи.
+// Если группа не влезает на лист, она переносится на лист 1а целиком; блок,
+// длиннее целого листа, режется (строки + текст, хвост на следующих листах).
+// Отступ 10 мм со всех сторон.
 var NOTICE_MM = 72 / 25.4;
 
 function noticeWrapLines(text, font, size, maxW) {
@@ -1947,54 +2035,82 @@ function noticeTableGeometry(rect, font, rows) {
   return {
     x: rect.x + inset, top: rect.y + rect.height - gapTop, w: w, hasIzm: hasIzm,
     col1: col1, col2: col2, col3: w - col1 - col2,
-    rowH: rowH, bs: bs, leading: leading,
+    rowH: rowH, bs: bs, leading: leading, availBody: availBody,
     capacity: Math.max(1, Math.floor(availBody / rowH)),
     capLines: Math.max(1, Math.floor((availBody - 7 - bs) / leading) + 1)
   };
 }
 
-function drawNoticeTable(page, font, geo, chunk, lines) {
+// Постраничная раскладка блоков причин: блок группы = max(высота строк, высота
+// текста); группа целиком уходит на страницу, если влезает, иначе — начинается
+// на новом листе; блок, длиннее целого листа, режется по строкам/строкам текста
+// (продолжение — на следующих листах, без повторного текста).
+function layoutNoticePages(groups, geo) {
+  function textHeight(lines) { return lines.length ? 3 + geo.bs + (lines.length - 1) * geo.leading + 4 : 0; }
+  var pages = [{ blocks: [] }];
+  var free = geo.availBody;
+  groups.forEach(function (g) {
+    var gRows = g.rows.slice();
+    var gLines = g.lines.slice();
+    var first = true;
+    while (gRows.length || gLines.length) {
+      var rowsFit = Math.min(gRows.length, Math.floor(free / geo.rowH));
+      var linesFit = Math.min(gLines.length, Math.max(0, Math.floor((free - 7 - geo.bs) / geo.leading) + 1));
+      if (!rowsFit && !linesFit) { pages.push({ blocks: [] }); free = geo.availBody; continue; }
+      var part = { rows: gRows.splice(0, rowsFit), lines: gLines.splice(0, linesFit), cont: !first };
+      first = false;
+      pages[pages.length - 1].blocks.push(part);
+      free -= Math.max(part.rows.length * geo.rowH, textHeight(part.lines));
+    }
+  });
+  return pages;
+}
+
+function drawNoticeBlocks(page, font, geo, pageData) {
   var black = PDFLib.rgb(0, 0, 0);
-  var x = geo.x, w = geo.w, rowH = geo.rowH, bs = geo.bs, hs = 8;
+  var x = geo.x, w = geo.w, rowH = geo.rowH, bs = geo.bs;
   var top = geo.top, bodyTop = top - rowH;
-  var n = chunk.length;
   var leading = geo.leading;
-  var textH = 3 + bs + (lines.length - 1) * leading + 4;
-  var bodyH = Math.max(n * rowH, textH);
-  var bottom = bodyTop - bodyH;
   var vx1 = x + (geo.hasIzm ? geo.col1 : 0), vx2 = vx1 + geo.col2;
 
-  page.drawRectangle({ x: x, y: bottom, width: w, height: top - bottom, borderColor: black, borderWidth: 0.75 });
+  // строки и текст каждой группы; нижняя граница группы — полная линия по ширине
+  // таблицы, внутри группы тонкие линии только в зоне "Изм."/"Обозначение".
+  var y = bodyTop;
+  pageData.blocks.forEach(function (part) {
+    var h = Math.max(part.rows.length * rowH, 3 + bs + (part.lines.length - 1) * leading + 4);
+    var bottom = y - h;
+    part.rows.forEach(function (row, i) {
+      var rowTop = y - i * rowH;
+      var baseline = rowTop - rowH / 2 - bs * 0.35;
+      if (geo.hasIzm) {
+        var izm = String(row.izm || '—');
+        page.drawText(izm, { x: x + geo.col1 / 2 - font.widthOfTextAtSize(izm, bs) / 2, y: baseline, size: bs, font: font });
+      }
+      page.drawText(String(row.obozn || ''), { x: vx1 + 4, y: baseline, size: bs, font: font });
+      if (i < part.rows.length - 1) {
+        page.drawLine({ start: { x: x, y: rowTop - rowH }, end: { x: vx2, y: rowTop - rowH }, thickness: 0.4, color: black });
+      }
+    });
+    part.lines.forEach(function (line, i) {
+      page.drawText(line, { x: vx2 + 4, y: y - 3 - bs - i * leading, size: bs, font: font });
+    });
+    page.drawLine({ start: { x: x, y: bottom }, end: { x: x + w, y: bottom }, thickness: 0.75, color: black });
+    y = bottom;
+  });
+
+  page.drawRectangle({ x: x, y: y, width: w, height: top - y, borderColor: black, borderWidth: 0.75 });
   page.drawLine({ start: { x: x, y: bodyTop }, end: { x: x + w, y: bodyTop }, thickness: 0.75, color: black });
-  if (geo.hasIzm) page.drawLine({ start: { x: vx1, y: top }, end: { x: vx1, y: bottom }, thickness: 0.75, color: black });
-  page.drawLine({ start: { x: vx2, y: top }, end: { x: vx2, y: bottom }, thickness: 0.75, color: black });
-  for (var i = 1; i < n; i++) {
-    var ly = bodyTop - i * rowH;
-    page.drawLine({ start: { x: x, y: ly }, end: { x: vx2, y: ly }, thickness: 0.4, color: black });
-  }
+  if (geo.hasIzm) page.drawLine({ start: { x: vx1, y: top }, end: { x: vx1, y: y }, thickness: 0.75, color: black });
+  page.drawLine({ start: { x: vx2, y: top }, end: { x: vx2, y: y }, thickness: 0.75, color: black });
 
   function center(text, cx, rowTop, size) {
     text = String(text || '');
     var tw = font.widthOfTextAtSize(text, size);
     page.drawText(text, { x: cx - tw / 2, y: rowTop - rowH / 2 - size * 0.35, size: size, font: font });
   }
-  if (geo.hasIzm) center('Изм.', x + geo.col1 / 2, top, hs);
-  center('Обозначение', vx1 + geo.col2 / 2, top, hs);
-  center('Примечание', vx2 + geo.col3 / 2, top, hs);
-
-  chunk.forEach(function (row, i) {
-    var rowTop = bodyTop - i * rowH;
-    var baseline = rowTop - rowH / 2 - bs * 0.35;
-    if (geo.hasIzm) {
-      var izm = String(row.izm || '—');
-      page.drawText(izm, { x: x + geo.col1 / 2 - font.widthOfTextAtSize(izm, bs) / 2, y: baseline, size: bs, font: font });
-    }
-    page.drawText(String(row.obozn || ''), { x: vx1 + 4, y: baseline, size: bs, font: font });
-  });
-
-  lines.forEach(function (line, i) {
-    page.drawText(line, { x: vx2 + 4, y: bodyTop - 3 - bs - i * leading, size: bs, font: font });
-  });
+  if (geo.hasIzm) center('Изм.', x + geo.col1 / 2, top, 8);
+  center('Обозначение', vx1 + geo.col2 / 2, top, 8);
+  center('Примечание', vx2 + geo.col3 / 2, top, 8);
 }
 
 async function buildNoticePdfBytes(data, assets) {
@@ -2038,23 +2154,21 @@ async function buildNoticePdfBytes(data, assets) {
   var rows = (data.contentRows && data.contentRows.length) ? data.contentRows : [{ izm: '—', obozn: '' }];
   var geo1 = noticeTableGeometry(rect1, font, rows);
   var geo2 = noticeTableGeometry(rect2, font, rows);
-  var reasonLines = noticeWrapLines(data.contentReason, font, geo1.bs, geo1.col3 - 8);
-  var chunks = [];
-  for (var ri = 0, li = 0; ri < rows.length || li < reasonLines.length;) {
-    var geo = chunks.length ? geo2 : geo1;
-    var rowsPage = rows.slice(ri, ri + geo.capacity);
-    var linesPage = reasonLines.slice(li, li + geo.capLines);
-    chunks.push({ rows: rowsPage, lines: linesPage });
-    ri += rowsPage.length; li += linesPage.length;
-  }
+  var groups = (data.contentGroups && data.contentGroups.length) ? data.contentGroups : [{ reason: '', rows: rows }];
+  // Текст причины каждой группы переносится по словам на ширину "Примечания",
+  // затем группы раскладываются по листам объединёнными ячейками.
+  groups.forEach(function (g) {
+    g.lines = noticeWrapLines(g.reason, font, geo1.bs, geo1.col3 - 8);
+  });
+  var pages = layoutNoticePages(groups, geo1);
 
-  var total = chunks.length;
+  var total = pages.length;
   for (var s = 2; s <= total; s++) {
     var copied = await pdf.copyPages(tplA, [0]);
     var page = copied[0];
     page.node.delete(PDFName.of('Annots'));
     pdf.addPage(page);
-    drawNoticeTable(page, font, geo2, chunks[s - 1].rows, chunks[s - 1].lines);
+    drawNoticeBlocks(page, font, geo2, pages[s - 1]);
     tplFields.forEach(function (t) {
       if (t.name === 'content') return;
       var f = form.createTextField('L' + s + '_' + t.name);
@@ -2098,7 +2212,7 @@ async function buildNoticePdfBytes(data, assets) {
   var contentField = form.getTextField('content');
   contentField.defaultUpdateAppearances(font);
   form.removeField(contentField);
-  drawNoticeTable(pdf.getPages()[0], font, geo1, chunks[0].rows, chunks[0].lines);
+  drawNoticeBlocks(pdf.getPages()[0], font, geo1, pages[0]);
 
   form.updateFieldAppearances(font);
   pdf.catalog.getOrCreateAcroForm().dict.set(PDFName.of('NeedAppearances'), PDFBool.False);

@@ -326,7 +326,7 @@ html,body{height:100%;overflow:hidden;font-family:var(--sans);font-size:13px;col
   <div class="conn-dot" id="connDot"></div>
   <span class="conn-lbl" id="connLbl">Ожидание Grist…</span>
 </div>
-<footer class="ver-footer">v0.41.0</footer>
+<footer class="ver-footer">v0.42.0</footer>
 
 <script>
 'use strict';
@@ -496,7 +496,11 @@ function refreshRoleRefsFromServer() {
         Approver: typeof (table.Approver && table.Approver[i]) === 'number' ? table.Approver[i] : 0,
         Product: typeof (table.Product && table.Product[i]) === 'number' ? table.Product[i] : 0,
         ChangeDeadline: (table.ChangeDeadline && table.ChangeDeadline[i]) || null,
-        IsExecuted: !!(table.IsExecuted && table.IsExecuted[i])
+        IsExecuted: !!(table.IsExecuted && table.IsExecuted[i]),
+        // ChangeReason — живая формула (оверрайд ChangeReasonManual + расчёт из
+        // Note привязанных документов, см. формулу колонки); сам оверрайд — новая
+        // колонка вне view section, onRecords() её не присылает, читаем здесь.
+        ChangeReasonManual: (table.ChangeReasonManual && table.ChangeReasonManual[i]) || ''
       };
     });
     state.roleRefsById = map;
@@ -836,15 +840,6 @@ function reasonGroups(list) {
     map[key].items.push(item);
   });
   return order;
-}
-
-function computeChangeReasonText(list) {
-  var groups = reasonGroups(list);
-  if (!groups.length) return '';
-  if (groups.length === 1) return groups[0].reason;
-  return groups.map(function (g) {
-    return (g.reason || '(без причины)') + ' — ' + g.items.map(function (i) { return i.designation; }).join(', ');
-  }).join('\n');
 }
 
 // Documents whose inventory_book row has no Product (no "первичное применение" —
@@ -1280,7 +1275,6 @@ function registerNotificationForProduct(g, btn) {
       : list.map(function (item) {
           return item.designation + (item.version != null ? '#' + item.version : '');
         }).join('\n') + '\n',
-    ChangeReason: computeChangeReasonText(list),
     Developer: state.selEmployees.developer || 0,
     Checker: state.selEmployees.checker || 0,
     NormControl: state.selEmployees.normControl || 0,
@@ -1784,7 +1778,12 @@ function editableRow(r) {
   var tdReason = document.createElement('td');
   tdReason.className = 'reg-reason';
   var taReason = document.createElement('textarea');
-  taReason.className = 'form-textarea'; taReason.value = r.ChangeReason || '';
+  taReason.className = 'form-textarea';
+  // Правим только оверрайд ChangeReasonManual (предзаполнение из fetchTable,
+  // см. refreshRoleRefsFromServer) — пусто = колонка-формула ChangeReason
+  // пересчитывается сама из Note привязанных документов.
+  taReason.value = roleRefs.ChangeReasonManual || '';
+  taReason.placeholder = 'Пусто — причина вычисляется автоматически';
   tdReason.appendChild(taReason);
   frag.appendChild(tdReason);
 
@@ -1793,7 +1792,7 @@ function editableRow(r) {
   var saveBtn = iconButton('cell-edit-btn save', checkSvg(), 'Сохранить');
   saveBtn.addEventListener('click', function () {
     var fields = {
-      ChangeReason: taReason.value.trim(),
+      ChangeReasonManual: taReason.value.trim(),
       Developer: typeof roleSel.developer === 'number' ? roleSel.developer : 0,
       Checker: typeof roleSel.checker === 'number' ? roleSel.checker : 0,
       NormControl: typeof roleSel.normControl === 'number' ? roleSel.normControl : 0,
